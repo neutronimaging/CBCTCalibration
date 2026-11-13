@@ -445,6 +445,51 @@ def test_reduced_model_fits_leaning_column():
     assert abs(red.radius_lean_deg(r.p, red.unpack(r.p)[1])) == pytest.approx(0.3, abs=0.01)
 
 
+def cluttered_image(centres, d_px=34, shape=(600, 400), seed=0, debris=True):
+    """Balls in front of a large dark holder block, a dark container wall and small debris."""
+    rng = np.random.default_rng(seed)
+    img = ball_image(centres, d_px=d_px, shape=shape)
+    img[20:100, 150:350] *= 0.07                  # holder: large and very dark
+    img[:, 60:90] *= 0.6                          # container wall seen edge-on, narrower than 1.6 d
+    for _ in range(40 if debris else 0):          # debris: small dark specks of scattered size
+        r, c, s = rng.integers(150, shape[0] - 20), rng.integers(200, shape[1] - 20), rng.integers(2, 6)
+        img[r:r + s, c:c + s] *= 0.4
+    return img
+
+
+def test_estimate_ball_px_ignores_clutter():
+    centres = [(75 + 0 * k, 150 + 45 * k) for k in range(9)]   # ball column on top of the wall
+    d, count = xg.estimate_ball_px(cluttered_image(centres))
+    assert d == pytest.approx(34, rel=0.1)
+    assert count >= 8
+
+
+def test_detect_balls_on_dark_wall():
+    centres = [(75.3 + 0.1 * k, 150.6 + 45 * k) for k in range(9)]
+    img = cluttered_image(centres)
+    det = xg.detect_balls(img, 34)
+    assert len(det) == 9
+    det = det[np.argsort(det[:, 1])]
+    # the wall edges cross the balls, yet the centres stay sub-pixel accurate
+    np.testing.assert_allclose(det[:, :2], centres, atol=0.15)
+
+
+def test_background_follows_slope_and_keeps_wall():
+    img = cluttered_image([(250.0, 300.0)])
+    bg = xg.background(img, 1.6 * 34)
+    clean = cluttered_image([], debris=False)
+    # the ball and the debris are removed, the sloped background, the wall and the holder stay
+    assert np.abs(bg[280:320, 230:270] / clean[280:320, 230:270] - 1).max() < 0.02
+    # (2 px margin at the synthetic, infinitely sharp step edges, which the 3 px smoothing rounds off)
+    assert np.abs(bg[300, 62:88] / clean[300, 62:88] - 1).max() < 0.01
+    assert np.abs(bg[22:98, 152:348] / clean[22:98, 152:348] - 1).max() < 0.01
+
+
+def test_estimate_ball_px_without_blobs():
+    with pytest.raises(RuntimeError, match="--ball-px"):
+        xg.estimate_ball_px(np.full((200, 200), 0.8))
+
+
 # ------------------------------------------------------ real data (opt.) -----
 real = pytest.mark.skipif(not os.path.exists(os.path.join(DATA_DIR, "xcal_00002.fits")),
                           reason="calibration data not available")

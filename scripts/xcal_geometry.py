@@ -130,38 +130,107 @@ def edge_diameter(t, u, v, r_guess, bin_px=0.25):
     return 2 * res.x[0]
 
 
-def detect_balls(n, ball_px, att_threshold=0.5, border=3):
-    """Return (u, v, diameter) of all fully visible balls in a normalized projection.
+def line_background(n, length, axis, dip=0.02):
+    """Background along one image axis with dark dips shorter than `length` bridged.
 
-    The smooth background (sample container etc.) is removed by a grey closing
-    larger than the ball shadow; the ball centre is the attenuation-weighted
-    centroid, the diameter comes from the steepest point of the radial edge
-    profile (`edge_diameter`).
+    A grey closing with a line finds the dips; inside them it would give a flat
+    value, which biases centroids on a sloped background. Instead the data are
+    interpolated linearly across each dip from the samples around it.
     """
-    size = int(1.6 * ball_px) | 1
-    bg = ndi.uniform_filter(ndi.grey_closing(n, size=(size, size)), 9)
-    att = np.clip(-np.log(np.clip(n / np.maximum(bg, 1e-6), 1e-3, None)), 0, None)
+    size = (int(length) | 1, 1) if axis == 0 else (1, int(length) | 1)
+    ns = ndi.uniform_filter1d(n, 3, axis=axis)
+    c = ndi.grey_closing(ns, size=size)
+    gap = ndi.binary_dilation((c - ns) > dip * c, structure=np.ones((5, 1) if axis == 0 else (1, 5), bool))
+    ns, gap = (ns, gap) if axis == 1 else (ns.T, gap.T)
+    bg = ns.copy()
+    x = np.arange(ns.shape[1])
+    for i in np.flatnonzero(gap.any(axis=1)):
+        ok = ~gap[i]
+        if ok.sum() >= 2:
+            bg[i, gap[i]] = np.interp(x[gap[i]], x[ok], ns[i, ok])
+        else:
+            bg[i] = c[i] if axis == 1 else c.T[i]
+    return bg if axis == 1 else bg.T
 
+
+def background(n, length):
+    """Transmission background without compact dark objects shorter than `length`.
+
+    Pointwise minimum of a vertical and a horizontal line background: each
+    removes dark structures shorter than `length` in its direction. Balls are
+    short in both directions and disappear in both; container walls and holder
+    edges are long in at least one direction and stay in the background, so
+    they do not show up as ball attenuation.
+    """
+    bg = np.minimum(line_background(n, length, 0), line_background(n, length, 1))
+    return ndi.uniform_filter(bg, 3)
+
+
+def attenuation(n, length):
+    return np.clip(-np.log(np.clip(n / np.maximum(background(n, length), 1e-6), 1e-3, None)), 0, None)
+
+
+def round_blobs(att, att_threshold=0.5, border=3, max_aspect=1.3, min_fill=0.6):
+    """Labelled blobs of att > threshold that are compact, round and not cut by the image edge.
+
+    Returns the label image and a list of (label, slice, area).
+    """
     lab, nlab = ndi.label(att > att_threshold)
     if nlab == 0:
-        return np.zeros((0, 3))
-    objs = ndi.find_objects(lab)
+        return lab, []
     areas = ndi.sum_labels(np.ones_like(att), lab, np.arange(1, nlab + 1))
-    a_nom = np.pi / 4 * ball_px**2
+    H, W = att.shape
     out = []
-    H, W = n.shape
-    for k, sl in enumerate(objs):
-        if not (0.4 * a_nom < areas[k] < 2.0 * a_nom):
-            continue
+    for k, sl in enumerate(ndi.find_objects(lab)):
         r0, r1, c0, c1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
         if r0 < border or c0 < border or r1 > H - border or c1 > W - border:
             continue  # truncated by the detector edge
         h, w = r1 - r0, c1 - c0
-        if max(h, w) / max(min(h, w), 1) > 1.3:
-            continue  # not round: overlapping or truncated
+        if max(h, w) / max(min(h, w), 1) > max_aspect or areas[k] < min_fill * h * w:
+            continue  # not round: overlapping, truncated or an edge fragment
+        out.append((k + 1, sl, areas[k]))
+    return lab, out
+
+
+def estimate_ball_px(n, min_px=6, rel_tol=0.1):
+    """Ball shadow diameter [px] from the largest group of equally sized round blobs.
+
+    The phantom has many identical balls, while other dark structures (holder,
+    container walls, noise) are few, elongated or of scattered size. A long
+    line-closing background removes everything up to 1/12 of the image size.
+    """
+    _, blobs = round_blobs(attenuation(n, min(n.shape) / 12))
+    d = np.array([2 * np.sqrt(a / np.pi) for _, _, a in blobs])
+    d = d[d >= min_px]
+    if d.size == 0:
+        raise RuntimeError("no round dark blobs found; set the ball size with --ball-px")
+    count = np.array([(np.abs(d - di) <= rel_tol * di).sum() for di in d])
+    best = d[np.argmax(count)]
+    return float(np.median(d[np.abs(d - best) <= rel_tol * best])), int(count.max())
+
+
+def detect_balls(n, ball_px, att_threshold=0.5, border=3):
+    """Return (u, v, diameter) of all fully visible balls in a normalized projection.
+
+    The background (sample container, holder) is removed by line closings
+    longer than the ball shadow (`background`); the ball centre is the
+    attenuation-weighted centroid, the diameter comes from a blurred-sphere fit
+    to the radial edge profile (`edge_diameter`).
+    """
+    att = attenuation(n, 1.6 * ball_px)
+
+    lab, blobs = round_blobs(att, att_threshold, border)
+    a_nom = np.pi / 4 * ball_px**2
+    out = []
+    H, W = n.shape
+    for label, sl, area in blobs:
+        if not (0.4 * a_nom < area < 2.0 * a_nom):
+            continue
+        r0, r1, c0, c1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+        h, w = r1 - r0, c1 - c0
         pad = max(4, int(0.3 * max(h, w)))
         R0, R1, C0, C1 = max(r0 - pad, 0), min(r1 + pad, H), max(c0 - pad, 0), min(c1 + pad, W)
-        mask = ndi.binary_dilation(lab[R0:R1, C0:C1] == k + 1, iterations=3)
+        mask = ndi.binary_dilation(lab[R0:R1, C0:C1] == label, iterations=3)
         a = att[R0:R1, C0:C1] * mask
         rr, cc = np.mgrid[R0:R1, C0:C1]
         s = a.sum()
@@ -461,6 +530,8 @@ def main():
     ap.add_argument("--ball-diameter", type=float, default=2.0, help="[mm]")
     ap.add_argument("--radius", type=float, default=25.0, help="ball circle radius around the axis [mm]")
     ap.add_argument("--radius-tol", type=float, default=0.01, help="1-sigma tolerance of the radius [mm]")
+    ap.add_argument("--ball-px", type=float, default=None,
+                    help="ball shadow diameter on the detector [px] (default: estimated from the first projection)")
     ap.add_argument("--ball-diameter-tol", type=float, default=0.005,
                     help="1-sigma tolerance of the ball diameter [mm], used with --scale ball")
     ap.add_argument("--radii", choices=["per-ball", "common"], default="per-ball",
@@ -493,17 +564,13 @@ def main():
     sel_idx = list(range(0, nfiles, args.step))
     print(f"{nfiles} projections, using {len(sel_idx)} (every {args.step}.)")
 
-    ball_px_guess = None
+    ball_px_guess = args.ball_px
     frames, frame_ang, frame_name = [], [], []
     for i in sel_idx:
         n = normalize(read_image(files[i]), dc, gain, fill_idx)
         if ball_px_guess is None:
-            # first estimate of the ball shadow size from a dark-blob threshold
-            lab, nl = ndi.label(n < 0.5 * np.median(n))
-            areas = ndi.sum_labels(np.ones_like(n), lab, np.arange(1, nl + 1))
-            areas = areas[(areas > 50) & (areas < 0.01 * n.size)]
-            ball_px_guess = 2 * np.sqrt(np.median(areas) / np.pi)
-            print(f"Ball shadow diameter ~ {ball_px_guess:.1f} px")
+            ball_px_guess, nblobs = estimate_ball_px(n)
+            print(f"Ball shadow diameter ~ {ball_px_guess:.1f} px (from {nblobs} equal round blobs)")
         det = detect_balls(n, ball_px_guess)
         frames.append(det)
         frame_ang.append(angles[i])
@@ -522,7 +589,14 @@ def main():
     for k, t in enumerate(keep):
         for fi, d in t.items():
             obs.append((k, frame_ang[fi], d[0], d[1], fi, d[2]))
-    obs = np.array(obs)
+    obs = np.array(obs).reshape(-1, 6)
+    if len(keep) < 3:
+        n_det = [len(f) for f in frames]
+        raise SystemExit(
+            f"Only {len(keep)} balls were found in at least {args.min_coverage:.0%} of the projections "
+            f"(detections per projection: min {min(n_det)}, median {int(np.median(n_det))}, max {max(n_det)}; "
+            f"ball shadow size used: {ball_px_guess:.1f} px). Check the size with --ball-px, "
+            f"or lower --min-coverage.")
 
     # --- fit (try both rotation senses, keep the better one)
     best = None
