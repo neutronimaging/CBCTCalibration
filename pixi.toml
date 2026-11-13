@@ -12,13 +12,13 @@ astropy = "*"
 matplotlib-base = "*"
 
 [tasks]
-calibrate = "python xcal_geometry.py"
+calibrate = "python scripts/xcal_geometry.py"
 
 [feature.test.dependencies]
 pytest = "*"
 
 [feature.test.tasks]
-test = "pytest tests"
+test = "pytest scripts/tests"
 
 [environments]
 test = ["test"]
