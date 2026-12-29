@@ -28,8 +28,84 @@ detector px and py.
 The best way to calibrate the geometry is to use the pixi runner (https://pixi.prefix.dev/latest/).
 
 ```bash
-pixi run calibrate --path <data path> --radius 5 --ball-diameter 1 --scale ball
+pixi run calibrate --path /data/xcal --radius 25 --ball-diameter 2
 ```
+
+This reads the FITS files in `/data/xcal` and expects the default file names:
+
+| Images | Option | Default pattern | Example file |
+|---|---|---|---|
+| Projections | `--proj` | `xcal_*.fits` | `xcal_00001.fits` |
+| Dark current | `--dc` | `xdc_*.fits` | `xdc_00001.fits` |
+| Open beam (flat field) | `--ob` | `xob_*.fits` | `xob_00001.fits` |
+
+### Examples
+
+#### Specify file names
+
+Use `--proj`, `--dc` and `--ob` if your files have other names. For files named
+`ct_00001.fits`, `dark_00001.fits` and `flat_00001.fits`:
+
+```bash
+pixi run calibrate --path /data/scan01 --proj "ct_*.fits" --dc "dark_*.fits" --ob "flat_*.fits" --radius 25 --ball-diameter 2
+```
+
+The patterns are relative to `--path`, so they can include subfolders:
+
+```bash
+pixi run calibrate --path /data/scan01 --proj "projections/ct_*.fits" --dc "refs/dark_*.fits" --ob "refs/flat_*.fits" --radius 25 --ball-diameter 2
+```
+
+A pattern with an absolute path is used as it is, e.g. for reference images shared by several scans:
+
+```bash
+pixi run calibrate --path /data/scan01 --proj "ct_*.fits" --dc "/data/refs/dark_*.fits" --ob "/data/refs/flat_*.fits" --radius 25 --ball-diameter 2
+```
+
+Some things to keep in mind:
+
+- Put the patterns in quotes, otherwise the shell may expand the `*` itself.
+- `*` matches any text, `?` one character and `[0-9]` one digit.
+- The files are used in alphabetical order, so the numbers need leading zeros (`ct_00002.fits`, not `ct_2.fits`).
+- The projection pattern must not match the reference images. Avoid `--proj "*.fits"` if all files are in the same folder.
+
+#### Rotation angles
+
+The angles are read from the header key `sp2_ry`. Use `--angle-key` for another key:
+
+```bash
+pixi run calibrate --path /data/scan01 --proj "ct_*.fits" --angle-key "sample_position_1/sp1_ry" --radius 25 --ball-diameter 2
+```
+
+If the key is missing in any of the files, the angles are spread evenly from 0 to `--arc` degrees, with the last projection at `--arc`.
+
+#### Scale from the ball size
+
+SOD scales with the radius of the ball circle. If you trust the ball diameter more than the radius, use it to set the scale:
+
+```bash
+pixi run calibrate --path /data/xcal --radius 5 --ball-diameter 1 --scale ball
+```
+
+`--radius` is the radius, not the diameter, of the ball circle. The report always lists the radius implied by the ball size, which reveals a wrong radius or ball diameter.
+
+#### Quick test and output folder
+
+Use fewer projections and no bootstrap for a quick test, and write the results to a separate folder:
+
+```bash
+pixi run calibrate --path /data/xcal --radius 25 --ball-diameter 2 --step 20 --nboot 0 --outdir /data/results/quicktest
+```
+
+#### Ball size on the detector
+
+The size of the ball shadow is estimated from the first projection. If the balls are not found, set it by hand in pixels:
+
+```bash
+pixi run calibrate --path /data/xcal --radius 25 --ball-diameter 2 --ball-px 34
+```
+
+### All arguments
 
 The calibration takes the following arguments.
 ```
@@ -48,6 +124,8 @@ The calibration takes the following arguments.
   --radius RADIUS       ball circle radius around the axis [mm]
   --radius-tol RADIUS_TOL
                         1-sigma tolerance of the radius [mm]
+  --ball-px BALL_PX     ball shadow diameter on the detector [px] (default:
+                        estimated from the first projection)
   --ball-diameter-tol BALL_DIAMETER_TOL
                         1-sigma tolerance of the ball diameter [mm], used with
                         --scale ball
