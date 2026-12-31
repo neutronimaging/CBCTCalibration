@@ -1,12 +1,12 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["numpy", "scipy", "astropy", "matplotlib"]
+# dependencies = ["numpy", "scipy", "astropy", "matplotlib", "pillow"]
 # ///
 """
 Cone-beam geometry calibration from a ball phantom.
 
 Reads every N-th projection (xcal_*.fits), normalizes with open-beam (xob_*)
-and dark-current (xdc_*) references, detects the steel balls, tracks them over
+and dark-current (xdc_*) references (FITS or TIFF images), detects the steel balls, tracks them over
 the rotation and fits a full cone-beam geometry model by least squares:
 
     SOD    source -> rotation axis distance               [mm]
@@ -38,6 +38,7 @@ import warnings
 
 import numpy as np
 from astropy.io import fits
+from PIL import Image
 from scipy import ndimage as ndi
 from scipy.optimize import least_squares, linear_sum_assignment
 
@@ -46,21 +47,38 @@ warnings.filterwarnings("ignore", module="astropy")
 GEO_NAMES = ["SOD", "SDD", "ppx", "ppy", "eta", "theta", "psi"]
 GEO_UNITS = ["mm", "mm", "px", "px", "deg", "deg", "deg"]
 N_GEO = len(GEO_NAMES)
+MIN_BALL_PX = 16  # ball shadow size needed by the detection filters, smaller ones are interpolated
+SMALL_BALL_ERR_PX = 0.25  # systematic error of the shadow size below MIN_BALL_PX, blur and radius mix
 
 
 # ---------------------------------------------------------------- I/O --------
+def is_tiff(fname):
+    return str(fname).lower().endswith((".tif", ".tiff"))
+
+
 def read_image(fname):
-    return fits.getdata(fname).astype(np.float32)
+    """Read a single-frame grey-level image, TIFF by file extension, otherwise FITS."""
+    if not is_tiff(fname):
+        return fits.getdata(fname).astype(np.float32)
+    with Image.open(fname) as img:
+        if getattr(img, "n_frames", 1) > 1:
+            raise ValueError(f"{fname}: multi-page TIFF is not supported, use one file per image")
+        data = np.asarray(img)
+    if data.ndim != 2:
+        raise ValueError(f"{fname}: expected a grey-level image, got shape {data.shape}")
+    return data.astype(np.float32)
 
 
 def read_angle(fname, key):
-    """Read the rotation angle from the header.
+    """Read the rotation angle from the FITS header, None for TIFF or a missing key.
 
     `key` is matched against the full HIERARCH keyword or its last path component
     (e.g. 'sp2_ry' matches 'sample_position_2/sp2_ry'). The header as a whole does
     not verify (NUL bytes in MODESTR), so only the angle card is fixed; its value
     is a string like "b'0.972 deg'".
     """
+    if is_tiff(fname):
+        return None
     header = fits.getheader(fname)
     names = [k for k in header.keys() if k == key or k.split("/")[-1] == key]
     if not names:
@@ -95,13 +113,14 @@ def sphere_profile(q, r, grid):
 
     q = (r0, mu, gamma, sigma, b): radius [px], attenuation, exponent of the
     chord length (gamma < 1 mimics beam hardening), Gaussian blur [px] and
-    background level. The blur is applied along r, valid for sigma << r0.
+    background level. The blur is applied along r; the shift sigma^2 / (2 r) adds
+    the effect of the edge curvature on a two-dimensional blur to first order.
     """
     r0, mu, gam, sig, b = q
     chord = 2 * np.sqrt(np.clip(r0**2 - grid**2, 0, None))
     t = ndi.gaussian_filter1d(b * np.exp(-mu * chord**gam), max(sig, 1e-3) / (grid[1] - grid[0]),
                               mode="nearest")
-    return np.interp(r, grid, t)
+    return np.interp(r + sig**2 / (2 * r), grid, t)
 
 
 def edge_diameter(t, u, v, r_guess, bin_px=0.25):
@@ -121,9 +140,9 @@ def edge_diameter(t, u, v, r_guess, bin_px=0.25):
     prof = np.bincount(idx, t.ravel()[sel], minlength=edges.size)[:edges.size - 1]
     ok = cnt > 0
     rc, prof, cnt = (edges[:-1] + bin_px / 2)[ok], prof[ok] / cnt[ok], cnt[ok]
-    grid = np.arange(0, 1.7 * r_guess, 0.05)
-    b0 = np.median(prof[rc > 1.3 * r_guess])
-    mu0 = -np.log(max(prof.min(), 1e-3) / b0) / (1.6 * r_guess)
+    grid = np.arange(0, 1.9 * r_guess, 0.05)
+    b0 = np.clip(np.median(prof[rc > 1.3 * r_guess]), 0.1, 1.9)
+    mu0 = max(-np.log(max(prof.min(), 1e-3) / b0) / (1.6 * r_guess), 1e-3)
     res = least_squares(lambda q: (sphere_profile(q, rc, grid) - prof) * np.sqrt(cnt),
                         [r_guess, mu0, 1.0, 1.0, b0],
                         bounds=([0.5 * r_guess, 0, 0.3, 0.05, 0], [1.5 * r_guess, np.inf, 1.5, 10, 2]))
@@ -192,8 +211,16 @@ def round_blobs(att, att_threshold=0.5, border=3, max_aspect=1.3, min_fill=0.6):
     return lab, out
 
 
-def estimate_ball_px(n, min_px=6, rel_tol=0.1):
-    """Ball shadow diameter [px] from the largest group of equally sized round blobs.
+def upsample(n, zoom):
+    """Cubic interpolation to `zoom` times more pixels, pixel edges stay aligned."""
+    if zoom == 1:
+        return n
+    rows, cols = ((np.arange(m * zoom) + 0.5) / zoom - 0.5 for m in n.shape)
+    return ndi.map_coordinates(n, np.meshgrid(rows, cols, indexing="ij"), order=3, mode="nearest")
+
+
+def equal_blobs(n, min_px, rel_tol):
+    """Median diameter [px] and count of the largest group of equally sized round blobs.
 
     The phantom has many identical balls, while other dark structures (holder,
     container walls, noise) are few, elongated or of scattered size. A long
@@ -203,10 +230,31 @@ def estimate_ball_px(n, min_px=6, rel_tol=0.1):
     d = np.array([2 * np.sqrt(a / np.pi) for _, _, a in blobs])
     d = d[d >= min_px]
     if d.size == 0:
-        raise RuntimeError("no round dark blobs found; set the ball size with --ball-px")
+        return 0.0, 0
     count = np.array([(np.abs(d - di) <= rel_tol * di).sum() for di in d])
     best = d[np.argmax(count)]
     return float(np.median(d[np.abs(d - best) <= rel_tol * best])), int(count.max())
+
+
+def estimate_ball_px(images, min_px=0.75 * MIN_BALL_PX, rel_tol=0.1, min_count=5, max_side=6000):
+    """Ball shadow diameter [px] and number of balls it is based on.
+
+    The largest group of equal round blobs of all `images` counts. Without such
+    a group the balls may be too small for the detection, e.g. in downsampled
+    images, and the search is repeated on interpolated images.
+    """
+    best, zoom = (0.0, 0), 1
+    while zoom == 1 or (zoom <= 16 and zoom * max(images[0].shape) <= max_side):
+        d, count = max((equal_blobs(upsample(n, zoom), min_px, rel_tol) for n in images),
+                       key=lambda r: r[1])
+        if count > best[1]:
+            best = d / zoom, count
+        if count >= min_count:
+            break
+        zoom *= 2
+    if best[1] == 0:
+        raise RuntimeError("no round dark blobs found; set the ball size with --ball-px")
+    return best
 
 
 def detect_balls(n, ball_px, att_threshold=0.5, border=3):
@@ -216,7 +264,16 @@ def detect_balls(n, ball_px, att_threshold=0.5, border=3):
     longer than the ball shadow (`background`); the ball centre is the
     attenuation-weighted centroid, the diameter comes from a blurred-sphere fit
     to the radial edge profile (`edge_diameter`).
+
+    The filters need balls of at least MIN_BALL_PX pixels. Images with smaller
+    balls are interpolated first and the results scaled back.
     """
+    zoom = max(1, int(np.ceil(MIN_BALL_PX / ball_px)))
+    if zoom > 1:
+        det = detect_balls(upsample(n, zoom), ball_px * zoom, att_threshold, border + zoom)
+        det[:, :2] = (det[:, :2] + 0.5) / zoom - 0.5
+        det[:, 2] /= zoom
+        return det
     att = attenuation(n, 1.6 * ball_px)
 
     lab, blobs = round_blobs(att, att_threshold, border)
@@ -521,9 +578,9 @@ def ball_scale(model, p, diam_px, good, ball_diameter):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--path", default=os.path.dirname(os.path.abspath(__file__)))
-    ap.add_argument("--proj", default="xcal_*.fits", help="projection file pattern")
-    ap.add_argument("--dc", default="xdc_*.fits", help="dark current file pattern")
-    ap.add_argument("--ob", default="xob_*.fits", help="open beam file pattern")
+    ap.add_argument("--proj", default="xcal_*.fits", help="projection file pattern (FITS or TIFF)")
+    ap.add_argument("--dc", default="xdc_*.fits", help="dark current file pattern (FITS or TIFF)")
+    ap.add_argument("--ob", default="xob_*.fits", help="open beam file pattern (FITS or TIFF)")
     ap.add_argument("--step", "-N", type=int, default=5, help="use every N-th projection")
     ap.add_argument("--pixel-size", type=float, default=0.139, help="detector pixel pitch [mm]")
     ap.add_argument("--pixel-tol", type=float, default=0.0, help="1-sigma tolerance of pixel pitch [mm]")
@@ -531,7 +588,7 @@ def main():
     ap.add_argument("--radius", type=float, default=25.0, help="ball circle radius around the axis [mm]")
     ap.add_argument("--radius-tol", type=float, default=0.01, help="1-sigma tolerance of the radius [mm]")
     ap.add_argument("--ball-px", type=float, default=None,
-                    help="ball shadow diameter on the detector [px] (default: estimated from the first projection)")
+                    help="ball shadow diameter on the detector [px] (default: estimated from three projections)")
     ap.add_argument("--ball-diameter-tol", type=float, default=0.005,
                     help="1-sigma tolerance of the ball diameter [mm], used with --scale ball")
     ap.add_argument("--radii", choices=["per-ball", "common"], default="per-ball",
@@ -539,7 +596,7 @@ def main():
     ap.add_argument("--scale", choices=["radius", "ball"], default="radius",
                     help="absolute scale from the nominal circle radius or from the ball diameter")
     ap.add_argument("--angle-key", default="sp2_ry", help="header key with rotation angle in degrees")
-    ap.add_argument("--arc", type=float, default=360.0, help="scan arc if no angle in header [deg]")
+    ap.add_argument("--arc", type=float, default=360.0, help="angle of the last projection if there is no angle in the header, e.g. TIFF [deg]")
     ap.add_argument("--min-coverage", type=float, default=0.5,
                     help="keep balls seen in at least this fraction of the projections")
     ap.add_argument("--nboot", type=int, default=200, help="bootstrap repetitions (0 = off)")
@@ -557,20 +614,27 @@ def main():
 
     files = sorted(glob.glob(os.path.join(args.path, args.proj)))
     nfiles = len(files)
+    if nfiles == 0:
+        raise SystemExit(f"No projections match '{args.proj}' in {args.path}")
     angles = [read_angle(f, args.angle_key) for f in files]
     if any(a is None for a in angles):
-        print(f"Angle key '{args.angle_key}' not found in all headers, assuming uniform {args.arc} deg arc")
         angles = list(np.linspace(0, args.arc, nfiles))
+        reason = "TIFF images have no angle header" if any(map(is_tiff, files)) \
+            else f"Angle key '{args.angle_key}' not found in all headers"
+        print(f"{reason}, assuming uniform angles from 0 to {args.arc} deg "
+              f"(step {args.arc / max(nfiles - 1, 1):.4f} deg, set with --arc)")
     sel_idx = list(range(0, nfiles, args.step))
     print(f"{nfiles} projections, using {len(sel_idx)} (every {args.step}.)")
 
     ball_px_guess = args.ball_px
+    if ball_px_guess is None:
+        probe = sorted({sel_idx[0], sel_idx[len(sel_idx) // 3], sel_idx[2 * len(sel_idx) // 3]})
+        ball_px_guess, nblobs = estimate_ball_px(
+            [normalize(read_image(files[i]), dc, gain, fill_idx) for i in probe])
+        print(f"Ball shadow diameter ~ {ball_px_guess:.1f} px (from {nblobs} equal round blobs)")
     frames, frame_ang, frame_name = [], [], []
     for i in sel_idx:
         n = normalize(read_image(files[i]), dc, gain, fill_idx)
-        if ball_px_guess is None:
-            ball_px_guess, nblobs = estimate_ball_px(n)
-            print(f"Ball shadow diameter ~ {ball_px_guess:.1f} px (from {nblobs} equal round blobs)")
         det = detect_balls(n, ball_px_guess)
         frames.append(det)
         frame_ang.append(angles[i])
@@ -615,7 +679,12 @@ def main():
     D, all_obs = args.ball_diameter, np.ones(len(obs), bool)
     lam, lam_err, lam_ball = ball_scale(model, p_start, obs[:, 5], all_obs, D)
     R_ball = R / lam
-    R_ball_err = R_ball * np.hypot(lam_err / lam, args.ball_diameter_tol / D)
+    shadow = np.median(obs[:, 5])
+    size_err = SMALL_BALL_ERR_PX / shadow if shadow < MIN_BALL_PX else 0.0
+    R_ball_err = R_ball * np.sqrt((lam_err / lam)**2 + (args.ball_diameter_tol / D)**2 + size_err**2)
+    if size_err > 0:
+        print(f"Ball shadows of {shadow:.1f} px are too small for an accurate size (error ~{size_err:.0%})"
+              + (", SOD is more reliable with --scale radius" if args.scale == "ball" else ""))
     print(f"Ball size implies a circle radius of {R_ball:.3f} +/- {R_ball_err:.3f} mm (nominal {R} mm)")
     R_nominal, radius_tol_nominal = R, args.radius_tol
     if args.scale == "ball":

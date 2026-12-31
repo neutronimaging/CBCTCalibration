@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from astropy.io import fits
+from PIL import Image
 from scipy import ndimage as ndi
 
 import xcal_geometry as xg
@@ -94,6 +95,35 @@ def test_read_image_applies_bzero(tmp_path):
     img = xg.read_image(str(f))
     assert img.dtype == np.float32
     np.testing.assert_array_equal(img, np.arange(12).reshape(3, 4) + 1000)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+@pytest.mark.parametrize("name, compression", [("a.tif", None), ("a.TIFF", "tiff_lzw")])
+def test_read_image_tiff(tmp_path, dtype, name, compression):
+    data = (np.arange(12).reshape(3, 4) * (20 if dtype == np.uint8 else 5000)).astype(dtype)
+    Image.fromarray(data).save(tmp_path / name, format="TIFF", compression=compression)
+    img = xg.read_image(str(tmp_path / name))
+    assert img.dtype == np.float32
+    np.testing.assert_array_equal(img, data)
+    assert xg.read_angle(str(tmp_path / name), "sp2_ry") is None
+
+
+def test_read_image_tiff_rejects_stack_and_colour(tmp_path):
+    page = Image.fromarray(np.zeros((3, 4), np.uint16))
+    page.save(tmp_path / "stack.tif", save_all=True, append_images=[page])
+    with pytest.raises(ValueError, match="multi-page"):
+        xg.read_image(str(tmp_path / "stack.tif"))
+    Image.fromarray(np.zeros((3, 4, 3), np.uint8)).save(tmp_path / "rgb.tif")
+    with pytest.raises(ValueError, match="grey-level"):
+        xg.read_image(str(tmp_path / "rgb.tif"))
+
+
+def test_load_references_tiff(tmp_path):
+    for i in range(3):
+        Image.fromarray(np.full((20, 30), 100, np.uint16)).save(tmp_path / f"dark_{i}.tif")
+        Image.fromarray(np.full((20, 30), 10000, np.uint16)).save(tmp_path / f"flat_{i}.tif")
+    dc, gain, bad = xg.load_references(str(tmp_path), "dark_*.tif", "flat_*.tif")
+    assert dc[0, 0] == 100 and gain[0, 0] == 9900 and not bad.any()
 
 
 def test_load_references_median_and_bad_pixels(tmp_path):
@@ -459,7 +489,7 @@ def cluttered_image(centres, d_px=34, shape=(600, 400), seed=0, debris=True):
 
 def test_estimate_ball_px_ignores_clutter():
     centres = [(75 + 0 * k, 150 + 45 * k) for k in range(9)]   # ball column on top of the wall
-    d, count = xg.estimate_ball_px(cluttered_image(centres))
+    d, count = xg.estimate_ball_px([cluttered_image(centres)])
     assert d == pytest.approx(34, rel=0.1)
     assert count >= 8
 
@@ -487,7 +517,38 @@ def test_background_follows_slope_and_keeps_wall():
 
 def test_estimate_ball_px_without_blobs():
     with pytest.raises(RuntimeError, match="--ball-px"):
-        xg.estimate_ball_px(np.full((200, 200), 0.8))
+        xg.estimate_ball_px([np.full((200, 200), 0.8)])
+
+
+def downsampled_column(factor, nballs=14, noise=0.004):
+    """Column of 34 px balls on a dark wall and beside it, reduced with an anti-aliasing filter."""
+    centres = np.array([(331.3 + 0.7 * k, 90.6 + 59.3 * k) for k in range(nballs)])
+    img = ball_image(centres, d_px=34, shape=(960, 640))
+    img[:, 340:400] *= 0.7
+    small = Image.fromarray(img.astype(np.float32)).resize((640 // factor, 960 // factor), Image.LANCZOS)
+    small = np.asarray(small) + np.random.default_rng(0).normal(0, noise, (960 // factor, 640 // factor))
+    return small, (centres + 0.5) / factor - 0.5
+
+
+# the wall edge cuts through the balls; at factor 16 (ball of 2 px) that costs up to 0.1 px
+@pytest.mark.parametrize("factor, atol", [(4, 0.05), (8, 0.05), (16, 0.12)])
+def test_downsampled_balls(factor, atol):
+    img, centres = downsampled_column(factor)
+    ball_px, count = xg.estimate_ball_px([img])
+    assert ball_px == pytest.approx(34 / factor, rel=0.2)
+    assert count >= 12
+    det = xg.detect_balls(img, ball_px)
+    assert len(det) == len(centres)
+    np.testing.assert_allclose(det[np.argsort(det[:, 1]), :2], centres, atol=atol)
+
+
+def test_upsample_keeps_positions():
+    rr, cc = np.mgrid[0:30, 0:40]
+    img = np.exp(-((cc - 17.3) ** 2 + (rr - 12.6) ** 2) / 18.0)
+    up = xg.upsample(img, 4)
+    assert up.shape == (120, 160)
+    v, u = (np.array(ndi.center_of_mass(up)) + 0.5) / 4 - 0.5
+    assert (u, v) == (pytest.approx(17.3, abs=0.01), pytest.approx(12.6, abs=0.01))
 
 
 # ------------------------------------------------------ real data (opt.) -----

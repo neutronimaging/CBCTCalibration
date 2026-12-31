@@ -31,13 +31,15 @@ The best way to calibrate the geometry is to use the pixi runner (https://pixi.p
 pixi run calibrate --path /data/xcal --radius 25 --ball-diameter 2
 ```
 
-This reads the FITS files in `/data/xcal` and expects the default file names:
+This reads the images in `/data/xcal` and expects the default file names:
 
 | Images | Option | Default pattern | Example file |
 |---|---|---|---|
 | Projections | `--proj` | `xcal_*.fits` | `xcal_00001.fits` |
 | Dark current | `--dc` | `xdc_*.fits` | `xdc_00001.fits` |
 | Open beam (flat field) | `--ob` | `xob_*.fits` | `xob_00001.fits` |
+
+The [users manual](scripts/docs/xcal_users_manual.md) describes how to handle different kinds of scans, how to check the result and what to do when something goes wrong.
 
 ### Examples
 
@@ -69,9 +71,21 @@ Some things to keep in mind:
 - The files are used in alphabetical order, so the numbers need leading zeros (`ct_00002.fits`, not `ct_2.fits`).
 - The projection pattern must not match the reference images. Avoid `--proj "*.fits"` if all files are in the same folder.
 
+#### TIFF images
+
+Images can be FITS or TIFF (`.tif`, `.tiff`), chosen by the file extension. The default patterns are for FITS, so specify all three patterns for TIFF:
+
+```bash
+pixi run calibrate --path /data/scan01 --proj "ct_*.tif" --dc "dark_*.tif" --ob "flat_*.tif" --arc 360 --radius 25 --ball-diameter 2
+```
+
+- The rotation angles are not read from TIFF files. They are spread evenly from 0 to `--arc`, which is the angle of the *last* projection: use `--arc 360` for 361 projections in 1° steps, but `--arc 359` for 360 projections. The script prints the resulting angle step.
+- Each file must hold one grey-level image. Multi-page stacks and colour images are rejected.
+- Use the raw grey levels. If the TIFFs were converted from FITS, check that the conversion did not rescale them, or flip them vertically, which changes ppy.
+
 #### Rotation angles
 
-The angles are read from the header key `sp2_ry`. Use `--angle-key` for another key:
+For FITS images, the angles are read from the header key `sp2_ry`. Use `--angle-key` for another key:
 
 ```bash
 pixi run calibrate --path /data/scan01 --proj "ct_*.fits" --angle-key "sample_position_1/sp1_ry" --radius 25 --ball-diameter 2
@@ -99,11 +113,22 @@ pixi run calibrate --path /data/xcal --radius 25 --ball-diameter 2 --step 20 --n
 
 #### Ball size on the detector
 
-The size of the ball shadow is estimated from the first projection. If the balls are not found, set it by hand in pixels:
+The size of the ball shadow is estimated from three of the projections. If the balls are not found, set it by hand in pixels:
 
 ```bash
 pixi run calibrate --path /data/xcal --radius 25 --ball-diameter 2 --ball-px 34
 ```
+
+#### Downsampled images and small balls
+
+Images with ball shadows below 16 px are interpolated before the detection, so balls down to about 2 px can be used. Multiply the pixel size by the downsampling factor, e.g. 0.139 mm pixels downsampled by 8:
+
+```bash
+pixi run calibrate --path /data/scan01_ds08 --proj "ct_*.tif" --dc "dark_*.tif" --ob "flat_*.tif" --pixel-size 1.112 --radius 25 --ball-diameter 2
+```
+
+- ppx, ppy and COR are in downsampled pixels. For the original pixels use `(x + 0.5) * factor - 0.5`.
+- Avoid `--scale ball` here: the size of such small shadows is only known to about 0.25 px, which is 3 % of SOD for 8 px and 12 % for 2 px shadows. The script warns and includes this in the uncertainty of SOD. With `--scale radius` SOD is not affected.
 
 ### All arguments
 
@@ -111,9 +136,9 @@ The calibration takes the following arguments.
 ```
   -h, --help            show this help message and exit
   --path PATH
-  --proj PROJ           projection file pattern
-  --dc DC               dark current file pattern
-  --ob OB               open beam file pattern
+  --proj PROJ           projection file pattern (FITS or TIFF)
+  --dc DC               dark current file pattern (FITS or TIFF)
+  --ob OB               open beam file pattern (FITS or TIFF)
   --step, -N STEP       use every N-th projection
   --pixel-size PIXEL_SIZE
                         detector pixel pitch [mm]
@@ -125,7 +150,7 @@ The calibration takes the following arguments.
   --radius-tol RADIUS_TOL
                         1-sigma tolerance of the radius [mm]
   --ball-px BALL_PX     ball shadow diameter on the detector [px] (default:
-                        estimated from the first projection)
+                        estimated from three projections)
   --ball-diameter-tol BALL_DIAMETER_TOL
                         1-sigma tolerance of the ball diameter [mm], used with
                         --scale ball
@@ -137,7 +162,8 @@ The calibration takes the following arguments.
                         the ball diameter
   --angle-key ANGLE_KEY
                         header key with rotation angle in degrees
-  --arc ARC             scan arc if no angle in header [deg]
+  --arc ARC             angle of the last projection if there is no angle in
+                        the header, e.g. TIFF [deg]
   --min-coverage MIN_COVERAGE
                         keep balls seen in at least this fraction of the
                         projections
